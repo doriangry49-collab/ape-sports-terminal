@@ -14,6 +14,12 @@ def format_oos_audit_table(report: OOSAuditReport) -> str:
     lines.append("  TASK-022: OUT-OF-SAMPLE (OOS) PERFORMANCE & MARKET CALIBRATION AUDIT")
     lines.append("=" * 105)
     lines.append(f"  Audit Status:              {report.audit_status.value}")
+    lines.append(f"  Data Provenance:           {report.data_provenance}")
+    if report.excluded_simulated_count or report.excluded_invalid_settlement_count:
+        lines.append(
+            f"  Excluded Records:          {report.excluded_simulated_count} simulated, "
+            f"{report.excluded_invalid_settlement_count} invalid settlement"
+        )
     lines.append(f"  Generated At:              {report.generated_at}")
     lines.append(f"  Total Predictions:         {report.total_predictions_in_snapshot:,}")
     lines.append(f"  Settled Records:           {report.total_settled_records:,}")

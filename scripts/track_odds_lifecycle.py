@@ -34,7 +34,7 @@ def build_simulated_time_series(
     predictions_path: Path,
 ) -> dict[str, list[dict[str, any]]]:
     """Generate realistic pre-match odds movement time-lapse for lifecycle verification."""
-    with open(predictions_path, "r", encoding="utf-8") as f:
+    with open(predictions_path, encoding="utf-8") as f:
         pred_data = json.load(f)
 
     # Deterministic seed for reproducible testing
@@ -54,15 +54,12 @@ def build_simulated_time_series(
             s_name = sel.get("selection", "")
             bm = sel.get("bookmaker", "")
             init_odds = float(sel.get("bookmaker_odds", 1.0))
-            m_ev = float(sel.get("expected_value_percent", 0.0))
 
             lid = make_lifecycle_id(eid, mkt, s_name, bm)
 
-            # Generate 2 intermediate snapshot points: T-24h and T-2h
-            # If EV > 0 (sharp value), market has higher tendency to shorten (smart money)
-            drift_bias = -0.04 if m_ev > 5.0 else 0.02
-            variation_1 = rng.uniform(-0.03, 0.03) + drift_bias
-            variation_2 = rng.uniform(-0.02, 0.02) + (drift_bias * 1.2)
+            # Generate 2 intermediate snapshot points: T-24h and T-2h (EV-independent)
+            variation_1 = rng.uniform(-0.04, 0.04)
+            variation_2 = rng.uniform(-0.03, 0.03)
 
             odds_t24 = max(1.02, round(init_odds * (1.0 + variation_1), 2))
             odds_t2 = max(1.02, round(odds_t24 * (1.0 + variation_2), 2))
@@ -75,11 +72,13 @@ def build_simulated_time_series(
                     "snapshot_id": f"snap_t24_{eid[:10]}",
                     "timestamp": t_24h_dt.isoformat(),
                     "odds": odds_t24,
+                    "source": "SIMULATED",
                 },
                 {
                     "snapshot_id": f"snap_t2_{eid[:10]}",
                     "timestamp": t_2h_dt.isoformat(),
                     "odds": odds_t2,
+                    "source": "SIMULATED",
                 },
             ]
 
@@ -115,15 +114,15 @@ def main() -> None:
 
     fresh_records = None
     if args.capture_now:
-        with open(pred_path, "r", encoding="utf-8") as f:
+        with open(pred_path, encoding="utf-8") as f:
             pred_data = json.load(f)
         fixtures = pred_data.get("predictions", [])
         print(f"[*] Capturing live odds for {len(fixtures)} fixtures from PropLine...")
-        fresh_records = tracker.capture_live_odds_for_predicted_events(
+        fresh_records, capture_report = tracker.capture_live_odds_for_predicted_events(
             predicted_fixtures=fixtures,
             captured_at=datetime.now(UTC),
         )
-        print(f"[+] Captured {len(fresh_records)} live odds records.")
+        print(f"[+] Captured {len(fresh_records)} live odds records. Report: {capture_report}")
 
     sim_series = None
     if args.simulate_time_lapse:

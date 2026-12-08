@@ -217,9 +217,10 @@ def test_last_prematch_odds_ignores_post_kickoff(sample_prediction_data, tmp_pat
     )
 
     rec = tracker.ledger[lid_arsenal]
-    assert rec["movement"]["latest_odds"] == 1.10
+    assert rec["movement"]["latest_odds"] == 1.40
     # last_prematch_odds should be 1.40, NOT the post-kickoff 1.10!
     assert rec["movement"]["last_prematch_odds"] == 1.40
+    assert rec["movement"]["delta_odds"] == -0.10
     assert rec["lifecycle_state"] == "KICKOFF_PASSED"
 
 
@@ -356,4 +357,291 @@ def test_tracker_idempotence_double_run(sample_prediction_data, tmp_path):
 
     assert p1["summary"]["total_selections_tracked"] == p2["summary"]["total_selections_tracked"]
     assert len(tracker.ledger) == 2
+
+
+def test_calculate_kickoff_proximity_fail_closed():
+    from datetime import timedelta, timezone
+
+    ref_utc = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+
+    # Malformed kickoff -> ValueError
+    with pytest.raises(ValueError):
+        calculate_kickoff_proximity("not-a-timestamp", ref_utc)
+
+    # Naive ref_time -> ValueError
+    with pytest.raises(ValueError):
+        calculate_kickoff_proximity("2026-10-10T15:00:00Z", datetime(2026, 10, 10, 12, 0, 0))
+
+    # +03:00 kickoff: 16:00+03:00 == 13:00Z -> 1h after 12:00Z -> T_1H
+    trt = timezone(timedelta(hours=3))
+    assert calculate_kickoff_proximity("2026-10-10T16:00:00+03:00", ref_utc) == KickoffProximity.T_1H
+    assert calculate_kickoff_proximity("2026-10-10T14:30:00+03:00", datetime(2026, 10, 10, 15, 0, 0, tzinfo=trt)) == KickoffProximity.POST_KICKOFF
+
+
+def test_timeline_sorting_mixed_timezones(sample_prediction_data, tmp_path):
+    mov_dir = tmp_path / "movement"
+    tracker = OddsLifecycleTracker(predictions_path=sample_prediction_data, movement_dir=mov_dir)
+    lid = make_lifecycle_id("test_epl_arsenal_leeds", "1x2", "Arsenal", "Bet365")
+
+    # 12:00+03:00 is 09:00Z (earlier than init 10:00Z and 11:00Z!)
+    sim_series = {
+        lid: [
+            {"snapshot_id": "utc_11", "timestamp": "2026-10-08T11:00:00Z", "odds": 1.38},
+            {"snapshot_id": "trt_12", "timestamp": "2026-10-08T12:00:00+03:00", "odds": 1.55},
+        ]
+    }
+    tracker.track_lifecycle(
+        simulated_time_series=sim_series,
+        now_dt=datetime(2026, 10, 8, 12, 0, 0, tzinfo=UTC),
+    )
+
+    timeline = tracker.ledger[lid]["snapshots_timeline"]
+    assert [pt["snapshot_id"] for pt in timeline] == ["trt_12", "init_test_epl_ars", "utc_11"]
+
+    # Naive timestamp raises ValueError
+    naive_series = {
+        lid: [{"snapshot_id": "bad", "timestamp": "2026-10-08T12:00:00", "odds": 1.40}]
+    }
+    with pytest.raises(ValueError):
+        tracker.track_lifecycle(
+            simulated_time_series=naive_series,
+            now_dt=datetime(2026, 10, 8, 12, 0, 0, tzinfo=UTC),
+        )
+
+
+def test_all_post_kickoff_snapshots_movement_is_none(tmp_path):
+    pred_file = tmp_path / "predictions.json"
+    pred_file.write_text(
+        json.dumps(
+            {
+                "predictions": [
+                    {
+                        "event_id": "e_post",
+                        "fixture": "A vs B",
+                        "competition": "EPL",
+                        "kickoff": "2026-10-10T15:00:00Z",
+                        "selections": [
+                            {
+                                "market": "1x2",
+                                "selection": "A",
+                                "bookmaker": "Bet365",
+                                "bookmaker_odds": 1.80,
+                                "model_probability": 0.60,
+                                "model_fair_odds": 1.67,
+                                "expected_value_percent": 8.0,
+                                "prediction_timestamp": "2026-10-10T15:30:00Z",
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracker = OddsLifecycleTracker(predictions_path=pred_file, movement_dir=tmp_path / "mov")
+    tracker.track_lifecycle(now_dt=datetime(2026, 10, 10, 16, 0, 0, tzinfo=UTC))
+
+    lid = make_lifecycle_id("e_post", "1x2", "A", "Bet365")
+    rec = tracker.ledger[lid]
+    assert rec["movement"] is None
+    assert rec["lifecycle_state"] == "KICKOFF_PASSED"
+
+
+def test_missing_prediction_timestamp_marks_state_and_skips_movement(tmp_path):
+    pred_file = tmp_path / "predictions.json"
+    pred_file.write_text(
+        json.dumps(
+            {
+                "predictions": [
+                    {
+                        "event_id": "e_no_ts",
+                        "fixture": "A vs B",
+                        "competition": "EPL",
+                        "kickoff": "2026-10-10T15:00:00Z",
+                        "selections": [
+                            {
+                                "market": "1x2",
+                                "selection": "A",
+                                "bookmaker": "Bet365",
+                                "bookmaker_odds": 2.00,
+                                "model_probability": 0.55,
+                                "model_fair_odds": 1.82,
+                                "expected_value_percent": 10.0,
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracker = OddsLifecycleTracker(predictions_path=pred_file, movement_dir=tmp_path / "mov")
+    tracker.track_lifecycle(now_dt=datetime(2026, 10, 9, 12, 0, 0, tzinfo=UTC))
+
+    lid = make_lifecycle_id("e_no_ts", "1x2", "A", "Bet365")
+    rec = tracker.ledger[lid]
+    assert rec["lifecycle_state"] == "MISSING_PREDICTION_TIMESTAMP"
+    assert rec["movement"] is None
+    assert rec["snapshots_timeline"] == []
+
+
+def test_event_id_uses_utc_date_for_trt_midnight_match():
+    from sports_engine.adapters.propline_adapter import _make_event_id as pl_event_id
+    from sports_engine.adapters.xiddaa_adapter import _make_event_id as xi_event_id
+
+    # 2026-10-10T01:30:00+03:00 == 2026-10-09T22:30:00Z -> UTC date MUST be 20261009
+    ko_trt_early = "2026-10-10T01:30:00+03:00"
+    assert "20261009" in pl_event_id("Galatasaray", "Kasimpasa", ko_trt_early, "soccer_turkey_super_lig")
+    assert "20261009" in xi_event_id("123", "Galatasaray", "Kasimpasa", ko_trt_early)
+
+    # 2026-10-09T23:30:00+03:00 == 2026-10-09T20:30:00Z -> UTC date 20261009
+    ko_trt_late = "2026-10-09T23:30:00+03:00"
+    assert "20261009" in pl_event_id("Galatasaray", "Kasimpasa", ko_trt_late, "soccer_turkey_super_lig")
+    assert "20261009" in xi_event_id("123", "Galatasaray", "Kasimpasa", ko_trt_late)
+
+
+def test_corrupt_ledger_raises_and_save_creates_bak(sample_prediction_data, tmp_path):
+    from sports_engine.odds_lifecycle.domain import LedgerCorruptError
+
+    mov_dir = tmp_path / "movement"
+    mov_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = mov_dir / "lifecycle_ledger.json"
+    ledger_path.write_text("{corrupt json", encoding="utf-8")
+
+    with pytest.raises(LedgerCorruptError):
+        OddsLifecycleTracker(predictions_path=sample_prediction_data, movement_dir=mov_dir)
+
+    # Clean ledger -> save twice -> .bak created
+    ledger_path.unlink()
+    tracker = OddsLifecycleTracker(predictions_path=sample_prediction_data, movement_dir=mov_dir)
+    tracker.track_lifecycle(now_dt=datetime(2026, 10, 8, 12, 0, 0, tzinfo=UTC))
+    assert not (mov_dir / "lifecycle_ledger.json.bak").exists()
+    tracker.track_lifecycle(now_dt=datetime(2026, 10, 8, 13, 0, 0, tzinfo=UTC))
+    assert (mov_dir / "lifecycle_ledger.json.bak").exists()
+
+
+def test_capture_live_odds_missing_key_raises_adapter_error(sample_prediction_data, tmp_path, monkeypatch):
+    from sports_engine.odds_lifecycle.domain import AdapterError
+
+    monkeypatch.delenv("PROPLINE_KEY", raising=False)
+    tracker = OddsLifecycleTracker(predictions_path=sample_prediction_data, movement_dir=tmp_path / "mov", propline_key=None)
+    tracker.propline_key = None
+
+    with pytest.raises(AdapterError):
+        tracker.capture_live_odds_for_predicted_events([], datetime.now(UTC))
+
+
+def test_capture_live_odds_unknown_league_and_counts(sample_prediction_data, tmp_path):
+    tracker = OddsLifecycleTracker(predictions_path=sample_prediction_data, movement_dir=tmp_path / "mov", propline_key="dummy")
+    fixtures = [
+        {"event_id": "e_123", "competition": "Unknown Cup", "home_team": "A", "away_team": "B"},
+        {"event_id": "e_non_num", "competition": "Premier League", "home_team": "A", "away_team": "B"},
+        {"event_id": "e_456", "competition": "Premier League", "home_team": "A", "away_team": "B"},
+    ]
+    records, report = tracker.capture_live_odds_for_predicted_events(fixtures, datetime.now(UTC), max_fixtures=2)
+    assert records == []
+    assert report["truncated_to"] == 2
+    assert report["skipped_unknown_league"] == 1
+    assert report["skipped_non_numeric"] == 1
+    assert report["requested"] == 0
+
+
+def test_fresh_odds_unmatched_warning_and_counts(sample_prediction_data, tmp_path):
+    from sports_engine.adapters.schema import NormalizedOddsRecord
+
+    tracker = OddsLifecycleTracker(predictions_path=sample_prediction_data, movement_dir=tmp_path / "mov")
+    fresh = [
+        NormalizedOddsRecord(
+            event_id="nonexistent_event",
+            provider="propline",
+            bookmaker="Bet365",
+            sport="soccer",
+            country="England",
+            competition="Premier League",
+            home_team="X",
+            away_team="Y",
+            kickoff="2026-10-10T15:00:00Z",
+            market="1x2",
+            market_period="FULL_TIME",
+            match_phase="PREMATCH",
+            selection="X",
+            odds_decimal=2.10,
+            odds_raw="2.10",
+            odds_format="DECIMAL",
+            captured_at=datetime(2026, 10, 8, 12, 0, 0, tzinfo=UTC),
+            source_event_id="999",
+            source_market_id="h2h",
+            source_selection_id="X",
+            source_status="OPEN",
+        )
+    ]
+    payload = tracker.track_lifecycle(fresh_odds_records=fresh, now_dt=datetime(2026, 10, 8, 12, 0, 0, tzinfo=UTC))
+    assert payload["summary"]["fresh_odds_matched"] == 0
+    assert payload["summary"]["fresh_odds_unmatched"] == 1
+    assert any("FRESH_ODDS_UNMATCHED" in w for w in payload["warnings"])
+
+
+def test_invalid_odds_excluded_and_snapshot_dedupe(tmp_path):
+    pred_file = tmp_path / "predictions.json"
+    pred_file.write_text(
+        json.dumps(
+            {
+                "predictions": [
+                    {
+                        "event_id": "e_inv",
+                        "fixture": "A vs B",
+                        "competition": "Premier League",
+                        "kickoff": "2026-10-10T15:00:00Z",
+                        "selections": [
+                            {
+                                "market": "1x2",
+                                "selection": "A",
+                                "bookmaker": "Bet365",
+                                "bookmaker_odds": 1.0,
+                                "model_probability": 0.5,
+                                "model_fair_odds": 2.0,
+                                "expected_value_percent": 0.0,
+                                "prediction_timestamp": "2026-10-08T10:00:00Z",
+                            },
+                            {
+                                "market": "1x2",
+                                "selection": "B",
+                                "bookmaker": "Bet365",
+                                "bookmaker_odds": 2.0,
+                                "model_probability": 0.5,
+                                "model_fair_odds": 2.0,
+                                "expected_value_percent": 0.0,
+                                "prediction_timestamp": "2026-10-08T10:00:00Z",
+                            },
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracker = OddsLifecycleTracker(predictions_path=pred_file, movement_dir=tmp_path / "mov")
+    lid_b = make_lifecycle_id("e_inv", "1x2", "B", "Bet365")
+    sim_series = {
+        lid_b: [
+            {"snapshot_id": "dup_1", "timestamp": "2026-10-09T10:00:00Z", "odds": 1.90, "source": "SIMULATED"},
+            {"snapshot_id": "dup_1", "timestamp": "2026-10-09T10:00:00Z", "odds": 1.90, "source": "SIMULATED"},
+        ]
+    }
+    payload = tracker.track_lifecycle(simulated_time_series=sim_series, now_dt=datetime(2026, 10, 9, 12, 0, 0, tzinfo=UTC))
+
+    assert payload["summary"]["invalid_odds_excluded"] == 1
+    lid_a = make_lifecycle_id("e_inv", "1x2", "A", "Bet365")
+    assert tracker.ledger[lid_a]["lifecycle_state"] == "INVALID_ODDS"
+    assert tracker.ledger[lid_a]["movement"] is None
+    assert len(tracker.ledger[lid_b]["snapshots_timeline"]) == 2  # init + 1 deduped sim
+
+
+def test_compute_devig_clv_math():
+    from sports_engine.odds_lifecycle.domain import compute_devig_clv
+
+    assert compute_devig_clv(0.50, 0.55) == 0.10
+    assert compute_devig_clv(0.50, 0.45) == -0.10
+    with pytest.raises(ValueError):
+        compute_devig_clv(0.0, 0.55)
 

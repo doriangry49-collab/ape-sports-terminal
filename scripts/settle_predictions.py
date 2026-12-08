@@ -6,6 +6,7 @@ Usage:
 """
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -47,13 +48,31 @@ def main() -> None:
 
     manual_overrides = None
     if args.simulate_sample:
+        # Read event_id and kickoff directly from predictions snapshot instead of hardcoding
+        fixture_meta: dict[str, tuple[str, str]] = {}
+        if pred_path.exists():
+            with open(pred_path, encoding="utf-8") as f:
+                pred_data = json.load(f)
+            for fix in pred_data.get("predictions", []):
+                fname = fix.get("fixture", "")
+                if fname:
+                    fixture_meta[fname] = (fix.get("event_id", ""), fix.get("kickoff", ""))
+
+        def _ev(fixture_name: str, fallback_eid: str, fallback_ko: str) -> tuple[str, str]:
+            eid, ko = fixture_meta.get(fixture_name, (fallback_eid, fallback_ko))
+            return (eid or fallback_eid, ko or fallback_ko)
+
+        ars_eid, ars_ko = _ev("Arsenal vs Leeds", "propline_soccer_epl_20261010_arsenal_vs_leeds", "2026-10-10T11:30:00Z")
+        sun_eid, sun_ko = _ev("Sunderland vs Brighton", "propline_soccer_epl_20261010_sunderland_vs_brighton", "2026-10-10T14:00:00Z")
+        gal_eid, gal_ko = _ev("Galatasaray vs Kasimpasa", "propline_soccer_turkey_super_lig_20261010_galatasaray_vs_kasimpasa", "2026-10-10T17:00:00Z")
+
         # Provide real-world finished score scenarios for testing calibration and settlement math
         manual_overrides = {
             "Arsenal vs Leeds": MatchResult(
-                event_id="propline_soccer_epl_20261010_arsenal_vs_leeds",
+                event_id=ars_eid,
                 home_team="Arsenal",
                 away_team="Leeds",
-                kickoff="2026-10-10T11:30:00Z",
+                kickoff=ars_ko,
                 home_score=2,
                 away_score=0,
                 ht_home_score=1,
@@ -62,10 +81,10 @@ def main() -> None:
                 result_source="SIMULATED_VERIFICATION_SAMPLE",
             ),
             "Sunderland vs Brighton": MatchResult(
-                event_id="propline_soccer_epl_20261010_sunderland_vs_brighton",
+                event_id=sun_eid,
                 home_team="Sunderland",
                 away_team="Brighton",
-                kickoff="2026-10-10T14:00:00Z",
+                kickoff=sun_ko,
                 home_score=1,
                 away_score=1,
                 ht_home_score=0,
@@ -74,10 +93,10 @@ def main() -> None:
                 result_source="SIMULATED_VERIFICATION_SAMPLE",
             ),
             "Galatasaray vs Kasimpasa": MatchResult(
-                event_id="propline_soccer_turkey_super_lig_20261010_galatasaray_vs_kasimpasa",
+                event_id=gal_eid,
                 home_team="Galatasaray",
                 away_team="Kasimpasa",
-                kickoff="2026-10-10T17:00:00Z",
+                kickoff=gal_ko,
                 home_score=3,
                 away_score=1,
                 ht_home_score=2,

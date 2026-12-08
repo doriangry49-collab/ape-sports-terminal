@@ -39,7 +39,7 @@ def format_lifecycle_table(payload: dict[str, Any]) -> str:
         for r in top_short[:10]:
             fixt = r.get("fixture", "")[:23]
             sel = f"{r.get('market', '')} {r.get('selection', '')}"[:15]
-            m = r.get("movement", {})
+            m = r.get("movement") or {}
             init_o = m.get("initial_odds", 0.0)
             lat_o = m.get("latest_odds", 0.0)
             delta = m.get("delta_odds", 0.0)
@@ -58,7 +58,7 @@ def format_lifecycle_table(payload: dict[str, Any]) -> str:
         for r in top_drift[:10]:
             fixt = r.get("fixture", "")[:23]
             sel = f"{r.get('market', '')} {r.get('selection', '')}"[:15]
-            m = r.get("movement", {})
+            m = r.get("movement") or {}
             init_o = m.get("initial_odds", 0.0)
             lat_o = m.get("latest_odds", 0.0)
             delta = m.get("delta_odds", 0.0)

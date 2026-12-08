@@ -66,7 +66,9 @@ def _make_event_id(
     if kickoff:
         try:
             dt = datetime.fromisoformat(kickoff.replace("Z", "+00:00"))
-            date_part = dt.strftime("%Y%m%d")
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            date_part = dt.astimezone(UTC).strftime("%Y%m%d")
         except Exception:
             date_part = "unknown"
     return f"xiddaa_{date_part}_{home_n}_vs_{away_n}"

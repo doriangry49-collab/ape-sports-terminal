@@ -73,7 +73,7 @@ def generate_verified_sample_records() -> tuple[list[dict], dict]:
             # In mutually exclusive markets, exactly 1 selection wins
             winning_idx = rng.randint(0, len(selections) - 1)
 
-            for s_idx, (sel_name, odds) in enumerate(zip(selections, base_odds)):
+            for s_idx, (sel_name, odds) in enumerate(zip(selections, base_odds, strict=True)):
                 is_won = (s_idx == winning_idx)
                 st = "WON" if is_won else "LOST"
                 stake = 1.0
@@ -138,20 +138,32 @@ def main() -> None:
         help="Minimum independent events threshold to declare statistical sufficiency",
     )
     parser.add_argument(
+        "--output",
+        default="artifacts/performance/TASK-022-oos-audit.json",
+        help="Path to write OOS audit JSON artifact",
+    )
+    parser.add_argument(
         "--verify-sample",
         action="store_true",
         help="Run isolated verification mode with sample finished match results across 15 fixtures",
+    )
+    parser.add_argument(
+        "--allow-simulated",
+        action="store_true",
+        help="Include simulated/unverified settlement records in audit (marks report SIMULATED)",
     )
 
     args = parser.parse_args()
 
     settle_path = _PROJECT_ROOT / args.settlement_ledger
     life_path = _PROJECT_ROOT / args.lifecycle_ledger
+    out_path = _PROJECT_ROOT / args.output
 
     auditor = OOSPerformanceAuditor(
         settlement_ledger_path=settle_path,
         lifecycle_ledger_path=life_path,
         min_independent_events_threshold=args.min_events,
+        output_path=out_path,
     )
 
     if args.verify_sample:
@@ -160,13 +172,14 @@ def main() -> None:
         report = auditor.audit(
             settled_records_override=sample_records,
             lifecycle_ledger_override=sample_lifecycle,
+            allow_simulated=True,
         )
     else:
         print("[*] Running AUDIT on live settlement ledger...")
-        report = auditor.audit()
+        report = auditor.audit(allow_simulated=args.allow_simulated)
 
     print_oos_audit_table(report)
-    print(f"[+] Audit JSON artifact exported to: artifacts/performance/TASK-022-oos-audit.json")
+    print(f"[+] Audit JSON artifact exported to: {args.output}")
 
 
 if __name__ == "__main__":
