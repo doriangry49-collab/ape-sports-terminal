@@ -306,3 +306,69 @@ def test_15_model_ev_vs_realized_roi_separation():
     assert rec.model_ev_percent == 21.3
     assert rec.profit == -1.0
     assert rec.status == SettlementStatus.LOST
+
+
+def test_16_resolver_reports_adapter_errors_spec0012(monkeypatch):
+    """Test 16: ScoreResolver surfaces HTTP/network errors instead of silent pass (SPEC-0012)."""
+    from datetime import UTC, datetime
+
+    import httpx
+    import pytest
+
+    from sports_engine.settlement.resolver import ScoreAdapterError, ScoreResolver
+
+    class _FailingClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            raise httpx.ConnectTimeout("simulated timeout")
+
+    monkeypatch.setattr(httpx, "Client", _FailingClient)
+    resolver = ScoreResolver(propline_key="dummy", api_football_key="dummy")
+
+    with pytest.raises(ScoreAdapterError):
+        resolver.fetch_propline_scores(["soccer_epl"], raise_on_error=True)
+    assert len(resolver.last_fetch_errors) == 1
+
+    res = resolver.resolve_match_result(
+        event_id="e1",
+        provider_event_id="123",
+        home_team="Arsenal",
+        away_team="Leeds",
+        kickoff_iso="2026-10-10T12:00:00Z",
+        sports=["soccer_epl"],
+        now_dt=datetime(2026, 10, 10, 16, 0, 0, tzinfo=UTC),
+        strict_errors=False,
+    )
+    assert res.status == MatchStatus.UNKNOWN
+    assert res.result_source.startswith("ADAPTER_ERROR")
+    assert len(resolver.last_fetch_errors) == 2
+
+    with pytest.raises(ScoreAdapterError):
+        resolver.resolve_match_result(
+            event_id="e1",
+            provider_event_id="123",
+            home_team="Arsenal",
+            away_team="Leeds",
+            kickoff_iso="2026-10-10T12:00:00Z",
+            sports=["soccer_epl"],
+            now_dt=datetime(2026, 10, 10, 16, 0, 0, tzinfo=UTC),
+            strict_errors=True,
+        )
+
+    with pytest.raises(ValueError, match="Invalid kickoff"):
+        resolver.resolve_match_result(
+            event_id="e1",
+            provider_event_id=None,
+            home_team="Arsenal",
+            away_team="Leeds",
+            kickoff_iso="not-a-date",
+            sports=["soccer_epl"],
+        )

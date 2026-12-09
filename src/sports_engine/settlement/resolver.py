@@ -11,6 +11,7 @@ Ambiguous matches are marked MATCH_UNRESOLVED. Synthetic results are strictly fo
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import UTC, datetime
 from typing import Any
@@ -22,6 +23,11 @@ from sports_engine.normalization.canonical import normalize_entity_name
 from sports_engine.settlement.domain import MatchResult, MatchStatus
 
 load_dotenv()
+logger = logging.getLogger(__name__)
+
+
+class ScoreAdapterError(Exception):
+    """Raised when a score provider fails due to network, HTTP, or payload errors."""
 
 
 class ScoreResolver:
@@ -35,13 +41,18 @@ class ScoreResolver:
         self.propline_key = propline_key or os.getenv("PROPLINE_KEY")
         self.api_football_key = api_football_key or os.getenv("API_FOOTBALL_KEY")
         self._score_cache: dict[str, MatchResult] = {}
+        self.last_fetch_errors: list[dict[str, str]] = []
 
-    def fetch_propline_scores(self, sports: list[str]) -> list[dict[str, Any]]:
+    def fetch_propline_scores(
+        self,
+        sports: list[str],
+        raise_on_error: bool = False,
+    ) -> list[dict[str, Any]]:
         """Fetch scores from PropLine /scores endpoint for specified sports."""
         if not self.propline_key:
             return []
 
-        all_scores = []
+        all_scores: list[dict[str, Any]] = []
         headers = {"x-api-key": self.propline_key}
         with httpx.Client(timeout=15.0) as client:
             for s in sports:
@@ -49,12 +60,31 @@ class ScoreResolver:
                 try:
                     r = client.get(url, headers=headers)
                     if r.status_code == 200:
-                        all_scores.extend(r.json())
-                except Exception:
-                    pass
+                        data = r.json()
+                        if isinstance(data, list):
+                            all_scores.extend(data)
+                        else:
+                            msg = f"Unexpected PropLine /scores payload type for {s}: {type(data).__name__}"
+                            logger.warning(msg)
+                            self.last_fetch_errors.append({"provider": "propline", "sport": s, "error": msg})
+                    else:
+                        msg = f"PropLine /scores HTTP {r.status_code} for {s}"
+                        logger.warning(msg)
+                        self.last_fetch_errors.append({"provider": "propline", "sport": s, "error": msg})
+                except (httpx.HTTPError, ValueError) as exc:
+                    msg = f"PropLine /scores error for {s}: {exc}"
+                    logger.warning(msg)
+                    self.last_fetch_errors.append({"provider": "propline", "sport": s, "error": msg})
+
+        if raise_on_error and self.last_fetch_errors:
+            raise ScoreAdapterError(f"PropLine score fetch failed: {self.last_fetch_errors}")
         return all_scores
 
-    def fetch_api_football_scores(self, date_str: str) -> list[dict[str, Any]]:
+    def fetch_api_football_scores(
+        self,
+        date_str: str,
+        raise_on_error: bool = False,
+    ) -> list[dict[str, Any]]:
         """Fetch finished fixture scores from API-Football for given date (YYYY-MM-DD)."""
         if not self.api_football_key:
             return []
@@ -66,8 +96,16 @@ class ScoreResolver:
                 r = client.get(url, headers=headers, params={"date": date_str})
                 if r.status_code == 200:
                     return r.json().get("response", [])
-        except Exception:
-            pass
+                msg = f"API-Football /fixtures HTTP {r.status_code} for {date_str}"
+                logger.warning(msg)
+                self.last_fetch_errors.append({"provider": "api_football", "date": date_str, "error": msg})
+        except (httpx.HTTPError, ValueError) as exc:
+            msg = f"API-Football /fixtures error for {date_str}: {exc}"
+            logger.warning(msg)
+            self.last_fetch_errors.append({"provider": "api_football", "date": date_str, "error": msg})
+
+        if raise_on_error and self.last_fetch_errors:
+            raise ScoreAdapterError(f"API-Football score fetch failed: {self.last_fetch_errors}")
         return []
 
     def resolve_match_result(
@@ -79,20 +117,24 @@ class ScoreResolver:
         kickoff_iso: str,
         sports: list[str],
         now_dt: datetime | None = None,
+        strict_errors: bool = False,
     ) -> MatchResult:
         """Resolve current result for a predicted event."""
         now = now_dt or datetime.now(UTC)
+        self.last_fetch_errors = []
 
-        # 1. Check kickoff time
+        # 1. Check kickoff time (fail-closed on non-empty malformed kickoff)
         is_future = False
-        try:
-            kickoff_dt = datetime.fromisoformat(kickoff_iso.replace("Z", "+00:00"))
+        if isinstance(kickoff_iso, str) and kickoff_iso.strip():
+            try:
+                kickoff_dt = datetime.fromisoformat(kickoff_iso.strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(f"Invalid kickoff timestamp {kickoff_iso!r} for event {event_id}") from exc
             if kickoff_dt.tzinfo is None:
                 kickoff_dt = kickoff_dt.replace(tzinfo=UTC)
-            if kickoff_dt > now:
-                is_future = True
-        except Exception:
-            pass
+            is_future = kickoff_dt > now
+        else:
+            logger.warning("Missing kickoff timestamp for event %s", event_id)
 
         # If kickoff is in the future, it is definitively upcoming/pending
         if is_future:
@@ -152,38 +194,48 @@ class ScoreResolver:
                     )
 
         # 3. Try API-Football by date
-        try:
-            date_part = kickoff_iso.split("T")[0]
-            apif_scores = self.fetch_api_football_scores(date_part)
-            for f in apif_scores:
-                f_teams = f.get("teams", {})
-                fh_name = normalize_entity_name(f_teams.get("home", {}).get("name", ""))
-                fa_name = normalize_entity_name(f_teams.get("away", {}).get("name", ""))
+        date_part = kickoff_iso.split("T")[0] if isinstance(kickoff_iso, str) and kickoff_iso.strip() else ""
+        apif_scores = self.fetch_api_football_scores(date_part) if date_part else []
+        for f in apif_scores:
+            f_teams = f.get("teams", {})
+            fh_name = normalize_entity_name(f_teams.get("home", {}).get("name", ""))
+            fa_name = normalize_entity_name(f_teams.get("away", {}).get("name", ""))
 
-                if fh_name == norm_h and fa_name == norm_a:
-                    f_status = f.get("fixture", {}).get("status", {}).get("short")
-                    goals = f.get("goals", {})
-                    score = f.get("score", {})
-                    ht_score = score.get("halftime", {})
+            if fh_name == norm_h and fa_name == norm_a:
+                f_status = f.get("fixture", {}).get("status", {}).get("short")
+                goals = f.get("goals", {})
+                score = f.get("score", {})
+                ht_score = score.get("halftime", {})
 
-                    if f_status in ("FT", "AET", "PEN") and goals.get("home") is not None:
-                        return MatchResult(
-                            event_id=event_id,
-                            home_team=home_team,
-                            away_team=away_team,
-                            kickoff=kickoff_iso,
-                            home_score=int(goals["home"]),
-                            away_score=int(goals["away"]),
-                            ht_home_score=int(ht_score["home"]) if ht_score.get("home") is not None else None,
-                            ht_away_score=int(ht_score["away"]) if ht_score.get("away") is not None else None,
-                            status=MatchStatus.FINISHED,
-                            result_source="API_FOOTBALL_FIXTURES",
-                            fetched_at=now.isoformat(),
-                        )
-        except Exception:
-            pass
+                if f_status in ("FT", "AET", "PEN") and goals.get("home") is not None:
+                    return MatchResult(
+                        event_id=event_id,
+                        home_team=home_team,
+                        away_team=away_team,
+                        kickoff=kickoff_iso,
+                        home_score=int(goals["home"]),
+                        away_score=int(goals["away"]),
+                        ht_home_score=int(ht_score["home"]) if ht_score.get("home") is not None else None,
+                        ht_away_score=int(ht_score["away"]) if ht_score.get("away") is not None else None,
+                        status=MatchStatus.FINISHED,
+                        result_source="API_FOOTBALL_FIXTURES",
+                        fetched_at=now.isoformat(),
+                    )
 
         # 4. If kickoff was in the past but no source delivered score
+        if self.last_fetch_errors:
+            if strict_errors:
+                raise ScoreAdapterError(f"Score resolution failed for {event_id}: {self.last_fetch_errors}")
+            return MatchResult(
+                event_id=event_id,
+                home_team=home_team,
+                away_team=away_team,
+                kickoff=kickoff_iso,
+                status=MatchStatus.UNKNOWN,
+                result_source=f"ADAPTER_ERROR ({len(self.last_fetch_errors)} fetch error(s))",
+                fetched_at=now.isoformat(),
+            )
+
         return MatchResult(
             event_id=event_id,
             home_team=home_team,
