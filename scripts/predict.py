@@ -24,13 +24,16 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 from sports_engine.prediction_product.cli import print_prediction_product_dashboard
-from sports_engine.prediction_product.engine import LivePredictionProduct, LivePredictionProductConfig
+from sports_engine.prediction_product.engine import (
+    LivePredictionProduct,
+    LivePredictionProductConfig,
+)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live Prediction Product Engine (TASK-019)")
-    parser.add_argument("--propline-only", action="store_true", help="Execute PropLine only (disable Xiddaa)")
-    parser.add_argument("--xiddaa-only", action="store_true", help="Execute Xiddaa only (disable PropLine)")
+    parser.add_argument("--propline-only", action="store_true", help="Execute PropLine only (disable ESPN)")
+    parser.add_argument("--espn-only", action="store_true", help="Execute ESPN Public Odds only (disable PropLine)")
     parser.add_argument("--max-events", type=int, default=10, help="Max events to scan per competition")
     parser.add_argument("--decay-half-life", type=float, default=180.0, help="Model C time decay half life days")
     parser.add_argument("--single", action="store_true", help="Single fixture test mode")
@@ -42,8 +45,8 @@ def main() -> None:
     cfg = LivePredictionProductConfig(
         decay_half_life_days=args.decay_half_life,
         max_events_per_comp=args.max_events,
-        enable_propline=not args.xiddaa_only,
-        enable_xiddaa=not args.propline_only,
+        enable_propline=not args.espn_only,
+        enable_espn=not args.propline_only,
     )
 
     engine = LivePredictionProduct(config=cfg)

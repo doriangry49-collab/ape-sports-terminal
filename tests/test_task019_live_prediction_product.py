@@ -163,15 +163,15 @@ def test_7_correct_score_odds_band_classification():
 
 
 def test_8_propline_independence(tmp_path):
-    """Test 8: System executes successfully with Xiddaa disabled (PropLine standalone)."""
+    """Test 8: System executes successfully with ESPN disabled (PropLine standalone)."""
     cfg = LivePredictionProductConfig(
-        enable_xiddaa=False,
+        enable_espn=False,
         enable_propline=True,
         max_events_per_comp=2,
         artifacts_dir=tmp_path / "predictions",
         historical_dir=tmp_path / "historical",
     )
-    assert cfg.enable_xiddaa is False
+    assert cfg.enable_espn is False
     assert cfg.enable_propline is True
 
 

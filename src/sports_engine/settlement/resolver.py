@@ -108,6 +108,39 @@ class ScoreResolver:
             raise ScoreAdapterError(f"API-Football score fetch failed: {self.last_fetch_errors}")
         return []
 
+    def fetch_espn_scores(
+        self,
+        leagues: list[str] | None = None,
+        date_yyyymmdd: str | None = None,
+        raise_on_error: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Fetch finished match scores from ESPN public scoreboard (zero-cost, no API key)."""
+        target_leagues = leagues or ["eng.1", "tur.1"]
+        all_events: list[dict[str, Any]] = []
+        params = {"dates": date_yyyymmdd} if date_yyyymmdd else None
+
+        with httpx.Client(timeout=15.0) as client:
+            for lg in target_leagues:
+                url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{lg}/scoreboard"
+                try:
+                    r = client.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"})
+                    if r.status_code == 200:
+                        events = r.json().get("events", [])
+                        if isinstance(events, list):
+                            all_events.extend(events)
+                    else:
+                        msg = f"ESPN /scoreboard HTTP {r.status_code} for {lg}"
+                        logger.warning(msg)
+                        self.last_fetch_errors.append({"provider": "espn", "league": lg, "error": msg})
+                except (httpx.HTTPError, ValueError) as exc:
+                    msg = f"ESPN /scoreboard error for {lg}: {exc}"
+                    logger.warning(msg)
+                    self.last_fetch_errors.append({"provider": "espn", "league": lg, "error": msg})
+
+        if raise_on_error and self.last_fetch_errors:
+            raise ScoreAdapterError(f"ESPN score fetch failed: {self.last_fetch_errors}")
+        return all_events
+
     def resolve_match_result(
         self,
         event_id: str,
@@ -222,7 +255,46 @@ class ScoreResolver:
                         fetched_at=now.isoformat(),
                     )
 
-        # 4. If kickoff was in the past but no source delivered score
+        # 4. Try ESPN public scoreboard (zero-cost fallback)
+        date_yyyymmdd = date_part.replace("-", "") if date_part else None
+        espn_events = self.fetch_espn_scores(date_yyyymmdd=date_yyyymmdd)
+        for ev in espn_events:
+            comps = ev.get("competitions", [{}])
+            comp0 = comps[0] if comps else {}
+            teams = {c.get("homeAway"): c for c in comp0.get("competitors", [])}
+            if "home" not in teams or "away" not in teams:
+                continue
+            eh_name = normalize_entity_name(teams["home"].get("team", {}).get("displayName", ""))
+            ea_name = normalize_entity_name(teams["away"].get("team", {}).get("displayName", ""))
+            if eh_name == norm_h and ea_name == norm_a:
+                st_type = comp0.get("status", {}).get("type", {}) or ev.get("status", {}).get("type", {})
+                if st_type.get("completed") is True:
+                    h_sc = teams["home"].get("score")
+                    a_sc = teams["away"].get("score")
+                    if h_sc is not None and a_sc is not None:
+                        return MatchResult(
+                            event_id=event_id,
+                            home_team=home_team,
+                            away_team=away_team,
+                            kickoff=kickoff_iso,
+                            home_score=int(h_sc),
+                            away_score=int(a_sc),
+                            status=MatchStatus.FINISHED,
+                            result_source="ESPN_SCOREBOARD_API",
+                            fetched_at=now.isoformat(),
+                        )
+                else:
+                    return MatchResult(
+                        event_id=event_id,
+                        home_team=home_team,
+                        away_team=away_team,
+                        kickoff=kickoff_iso,
+                        status=MatchStatus.UPCOMING,
+                        result_source="ESPN_SCOREBOARD_NOT_FINISHED",
+                        fetched_at=now.isoformat(),
+                    )
+
+        # 5. If kickoff was in the past but no source delivered score
         if self.last_fetch_errors:
             if strict_errors:
                 raise ScoreAdapterError(f"Score resolution failed for {event_id}: {self.last_fetch_errors}")

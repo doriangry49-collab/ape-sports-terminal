@@ -28,12 +28,18 @@ from typing import Any
 import httpx
 from dotenv import load_dotenv
 
+from espn_odds_adapter import fetch_espn_sharp_odds_for_league
 from sports_engine.adapters.propline_adapter import normalize_propline_event
-from sports_engine.adapters.schema import CanonicalMarket, NormalizedOddsRecord
-from sports_engine.adapters.xiddaa_adapter import normalize_xiddaa_event
+from sports_engine.adapters.schema import (
+    CanonicalMarket,
+    MarketPeriod,
+    NormalizedOddsRecord,
+    OddsFormat,
+)
 from sports_engine.features.dataset import fetch_or_load_historical_matches
 from sports_engine.models.football_markets import FootballMarketEngine
 from sports_engine.models.time_decay_poisson import ModelCStatus, TimeDecayedPoissonModel
+from sports_engine.normalization.canonical import normalize_entity_name
 from sports_engine.storage.historical_odds_archive import (
     HistoricalOddsArchive,
     HistoricalOddsRecord,
@@ -54,9 +60,8 @@ class LivePredictionProductConfig:
     decay_half_life_days: float = 180.0
     shrinkage_weight: float = 3.0
     propline_key: str | None = field(default_factory=lambda: os.getenv("PROPLINE_KEY"))
-    xiddaa_key: str | None = field(default_factory=lambda: os.getenv("XIDDAA_KEY"))
-    enable_xiddaa: bool = True
     enable_propline: bool = True
+    enable_espn: bool = True
     max_events_per_comp: int = 5
     artifacts_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "artifacts" / "predictions" / "TASK-019")
     historical_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "artifacts" / "odds" / "historical")
@@ -238,6 +243,7 @@ class LivePredictionProduct:
                 ("soccer_uefa_nations_league", "UEFA Nations League", "Europe"),
             ]
             propline_success = False
+            propline_last_error = ""
 
             with httpx.Client(timeout=15.0) as client:
                 for sport_key, comp_name, country in pl_sports:
@@ -273,8 +279,10 @@ class LivePredictionProduct:
                                             d_odds, sport_key, comp_name, country, captured_at
                                         )
                                         ev_records.extend(norm_res.accepted)
-                                except Exception:
-                                    pass
+                                    else:
+                                        propline_last_error = f"HTTP {r_odds.status_code}"
+                                except (httpx.HTTPError, ValueError) as exc:
+                                    propline_last_error = f"{type(exc).__name__}: {exc}"
 
                                 canonical_eid = ev_records[0].event_id if ev_records else f"propline_{sport_key}_{ev_id}"
                                 discovered_events.append({
@@ -291,81 +299,131 @@ class LivePredictionProduct:
                                     "status": "DISCOVERED_WITH_ODDS" if ev_records else "DISCOVERED_NO_ODDS",
                                 })
                                 all_odds_records.extend(ev_records)
-                    except Exception:
-                        pass
+                        else:
+                            propline_last_error = f"HTTP {r_events.status_code}"
+                    except (httpx.HTTPError, ValueError) as exc:
+                        propline_last_error = f"{type(exc).__name__}: {exc}"
 
-            provider_status["propline"] = "AVAILABLE" if propline_success else "PROVIDER_UNAVAILABLE"
+            if propline_success:
+                provider_status["propline"] = "AVAILABLE"
+            elif propline_last_error:
+                provider_status["propline"] = f"PROVIDER_UNAVAILABLE ({propline_last_error})"
+            else:
+                provider_status["propline"] = "PROVIDER_UNAVAILABLE"
         else:
             provider_status["propline"] = "CONFIG_DISABLED_OR_NO_KEY"
 
         # ──────────────────────────────────────────────────────────────────────
-        # 2. Xiddaa (Pre-match playable events with rich market depth)
+        # 2. ESPN Public Scoreboard Odds (Zero-cost, no API key required)
         # ──────────────────────────────────────────────────────────────────────
-        if self.config.enable_xiddaa and self.config.xiddaa_key:
-            xi_headers = {"X-API-Key": self.config.xiddaa_key}
-            xiddaa_success = False
+        if self.config.enable_espn:
+            espn_leagues = [
+                ("eng.1", "Premier League", "England"),
+                ("tur.1", "Trendyol Süper Lig", "Turkey"),
+            ]
+            espn_events_found = 0
+            for league_slug, comp_name, country in espn_leagues:
+                espn_items = fetch_espn_sharp_odds_for_league(league_slug)
+                for ev in espn_items[: self.config.max_events_per_comp]:
+                    espn_events_found += 1
+                    h_team = ev["home"]
+                    a_team = ev["away"]
+                    commence = ev.get("kickoff") or ""
+                    src_eid = str(ev["event_id"])
+                    bm = str(ev.get("provider", "ESPN_DraftKings"))
 
-            with httpx.Client(timeout=15.0) as client:
-                try:
-                    r_xi = client.get(
-                        "https://xiddaa.com/api/v1/events",
-                        headers=xi_headers,
-                        params={"classification": "prematch", "take": self.config.max_events_per_comp * 2},
+                    date_part = "unknown"
+                    if commence:
+                        try:
+                            dt_ko = datetime.fromisoformat(commence.replace("Z", "+00:00"))
+                            if dt_ko.tzinfo is None:
+                                dt_ko = dt_ko.replace(tzinfo=UTC)
+                            date_part = dt_ko.astimezone(UTC).strftime("%Y%m%d")
+                        except ValueError:
+                            date_part = "unknown"
+                    canonical_eid = (
+                        f"espn_{date_part}_{normalize_entity_name(h_team)}_vs_{normalize_entity_name(a_team)}"
                     )
-                    if r_xi.status_code == 200:
-                        xiddaa_success = True
-                        items = r_xi.json().get("data", [])
-                        playable = [e for e in items if e.get("betting", {}).get("playableMarketCount", 0) > 0]
 
-                        for ev in playable[: self.config.max_events_per_comp]:
-                            ev_id = str(ev.get("id"))
-                            ev_name = ev.get("name", "")
-                            comp_info = ev.get("competition", {})
-                            comp_name = comp_info.get("name", "Unknown Competition")
-                            country = ev.get("country", {}).get("name", "International")
-                            commence = ev.get("startDate")
-
-                            h_team = ev.get("homeTeam", {}).get("name")
-                            a_team = ev.get("awayTeam", {}).get("name")
-                            if not h_team and " vs " in ev_name:
-                                parts = ev_name.split(" vs ")
-                                h_team, a_team = parts[0], parts[1]
-                            elif not h_team and " - " in ev_name:
-                                parts = ev_name.split(" - ")
-                                h_team, a_team = parts[0], parts[1]
-
-                            try:
-                                r_det = client.get(
-                                    f"https://xiddaa.com/api/v1/events/{ev_id}",
-                                    headers=xi_headers,
+                    ev_records: list[NormalizedOddsRecord] = []
+                    cur_1x2 = ev.get("current_1x2")
+                    if cur_1x2 and len(cur_1x2) == 3:
+                        for sel_label, odd_val in zip(("HOME", "DRAW", "AWAY"), cur_1x2, strict=True):
+                            if odd_val and odd_val > 1.0:
+                                ev_records.append(
+                                    NormalizedOddsRecord(
+                                        event_id=canonical_eid,
+                                        provider="espn",
+                                        bookmaker=bm,
+                                        sport="soccer",
+                                        country=country,
+                                        competition=comp_name,
+                                        home_team=h_team,
+                                        away_team=a_team,
+                                        kickoff=commence,
+                                        market=CanonicalMarket.H1X2.value,
+                                        market_period=MarketPeriod.FULL_MATCH.value,
+                                        match_phase="PREMATCH",
+                                        selection=sel_label,
+                                        odds_decimal=float(odd_val),
+                                        odds_raw=str(odd_val),
+                                        odds_format=OddsFormat.DECIMAL.value,
+                                        captured_at=captured_at,
+                                        source_event_id=src_eid,
+                                        source_market_id="moneyline",
+                                        source_selection_id=sel_label,
+                                        source_status="OPEN",
+                                    )
                                 )
-                                if r_det.status_code == 200:
-                                    det_data = r_det.json().get("data", {})
-                                    norm_res = normalize_xiddaa_event(det_data, captured_at)
-                                    ev_records = norm_res.accepted
-                                    canonical_eid = ev_records[0].event_id if ev_records else f"xiddaa_{ev_id}"
-                                    discovered_events.append({
-                                        "event_id": canonical_eid,
-                                        "source_event_id": ev_id,
-                                        "provider": "xiddaa",
-                                        "home_team": h_team or ev_name,
-                                        "away_team": a_team or "",
-                                        "competition": comp_name,
-                                        "country": country,
-                                        "sport": "soccer",
-                                        "commence_time": commence,
-                                        "odds_record_count": len(ev_records),
-                                        "status": "DISCOVERED_WITH_ODDS" if ev_records else "DISCOVERED_NO_ODDS",
-                                    })
-                                    all_odds_records.extend(ev_records)
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
 
-            provider_status["xiddaa"] = "AVAILABLE" if xiddaa_success else "PROVIDER_UNAVAILABLE"
+                    cur_ou25 = ev.get("current_ou25")
+                    if cur_ou25 and len(cur_ou25) == 2:
+                        for sel_label, odd_val in zip(("Over 2.5", "Under 2.5"), cur_ou25, strict=True):
+                            if odd_val and odd_val > 1.0:
+                                ev_records.append(
+                                    NormalizedOddsRecord(
+                                        event_id=canonical_eid,
+                                        provider="espn",
+                                        bookmaker=bm,
+                                        sport="soccer",
+                                        country=country,
+                                        competition=comp_name,
+                                        home_team=h_team,
+                                        away_team=a_team,
+                                        kickoff=commence,
+                                        market=CanonicalMarket.TOTALS.value,
+                                        market_period=MarketPeriod.FULL_MATCH.value,
+                                        match_phase="PREMATCH",
+                                        selection=sel_label,
+                                        odds_decimal=float(odd_val),
+                                        odds_raw=str(odd_val),
+                                        odds_format=OddsFormat.DECIMAL.value,
+                                        captured_at=captured_at,
+                                        source_event_id=src_eid,
+                                        source_market_id="total",
+                                        source_selection_id=sel_label,
+                                        source_status="OPEN",
+                                    )
+                                )
+
+                    discovered_events.append({
+                        "event_id": canonical_eid,
+                        "source_event_id": src_eid,
+                        "provider": "espn",
+                        "home_team": h_team,
+                        "away_team": a_team,
+                        "competition": comp_name,
+                        "country": country,
+                        "sport": "soccer",
+                        "commence_time": commence,
+                        "odds_record_count": len(ev_records),
+                        "status": "DISCOVERED_WITH_ODDS" if ev_records else "DISCOVERED_NO_ODDS",
+                    })
+                    all_odds_records.extend(ev_records)
+
+            provider_status["espn"] = "AVAILABLE" if espn_events_found > 0 else "PROVIDER_UNAVAILABLE"
         else:
-            provider_status["xiddaa"] = "CONFIG_DISABLED_OR_NO_KEY"
+            provider_status["espn"] = "CONFIG_DISABLED"
 
         return discovered_events, all_odds_records, provider_status
 
@@ -608,35 +666,36 @@ class LivePredictionProduct:
             "high_odds_candidates": high_odds_candidates[:50],  # top 50 high odds
         }
 
-        # Save to primary TASK-019 location
+        # Save to primary TASK-019 location ONLY when predictions are non-empty (protect against empty-run overwrite)
         task019_dir = self.config.artifacts_dir
         task019_dir.mkdir(parents=True, exist_ok=True)
 
-        pred_file = task019_dir / "predictions.json"
-        odds_file = task019_dir / "odds_snapshot.json"
-        meta_file = task019_dir / "model_metadata.json"
+        if evaluated_predictions:
+            pred_file = task019_dir / "predictions.json"
+            odds_file = task019_dir / "odds_snapshot.json"
+            meta_file = task019_dir / "model_metadata.json"
 
-        with open(pred_file, "w", encoding="utf-8") as f:
-            json.dump(predictions_payload, f, indent=2, ensure_ascii=False, default=str)
+            with open(pred_file, "w", encoding="utf-8") as f:
+                json.dump(predictions_payload, f, indent=2, ensure_ascii=False, default=str)
 
-        with open(odds_file, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "run_id": run_id,
-                    "captured_at": captured_at.isoformat(),
-                    "total_odds_records": len(odds_records),
-                    "unique_bookmakers": sorted(unique_bookmakers),
-                    "unique_markets": sorted(unique_markets),
-                    "records": [asdict(r) for r in odds_records],
-                },
-                f,
-                indent=2,
-                ensure_ascii=False,
-                default=str,
-            )
+            with open(odds_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "run_id": run_id,
+                        "captured_at": captured_at.isoformat(),
+                        "total_odds_records": len(odds_records),
+                        "unique_bookmakers": sorted(unique_bookmakers),
+                        "unique_markets": sorted(unique_markets),
+                        "records": [asdict(r) for r in odds_records],
+                    },
+                    f,
+                    indent=2,
+                    ensure_ascii=False,
+                    default=str,
+                )
 
-        with open(meta_file, "w", encoding="utf-8") as f:
-            json.dump(predictions_payload["model_metadata"], f, indent=2, ensure_ascii=False, default=str)
+            with open(meta_file, "w", encoding="utf-8") as f:
+                json.dump(predictions_payload["model_metadata"], f, indent=2, ensure_ascii=False, default=str)
 
         # Also save to timestamped run folder (guarantees run immutability)
         run_folder = task019_dir / run_id

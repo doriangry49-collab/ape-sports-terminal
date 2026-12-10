@@ -39,6 +39,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 ALLOWED_REAL_RESULT_SOURCES: frozenset[str] = frozenset({
     "PROPLINE_SCORES_API",
     "API_FOOTBALL_FIXTURES",
+    "ESPN_SCOREBOARD_API",
 })
 SETTLED_OUTCOME_STATUSES: frozenset[str] = frozenset({"WON", "LOST", "PUSH"})
 VOID_STATUSES: frozenset[str] = frozenset({"VOID", "POSTPONED", "CANCELLED", "ABANDONED"})

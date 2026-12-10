@@ -349,7 +349,7 @@ def test_16_resolver_reports_adapter_errors_spec0012(monkeypatch):
     )
     assert res.status == MatchStatus.UNKNOWN
     assert res.result_source.startswith("ADAPTER_ERROR")
-    assert len(resolver.last_fetch_errors) == 2
+    assert len(resolver.last_fetch_errors) == 4
 
     with pytest.raises(ScoreAdapterError):
         resolver.resolve_match_result(
@@ -372,3 +372,69 @@ def test_16_resolver_reports_adapter_errors_spec0012(monkeypatch):
             kickoff_iso="not-a-date",
             sports=["soccer_epl"],
         )
+
+
+def test_17_resolver_espn_scoreboard_resolution(monkeypatch):
+    """Test 17: ScoreResolver resolves finished match from ESPN public scoreboard."""
+    from datetime import UTC, datetime
+
+    import httpx
+
+    from sports_engine.settlement.resolver import ScoreResolver
+
+    class _FakeResp:
+        def __init__(self, status_code, data):
+            self.status_code = status_code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            if "eng.1" in url:
+                return _FakeResp(
+                    200,
+                    {
+                        "events": [
+                            {
+                                "id": "401879206",
+                                "competitions": [
+                                    {
+                                        "status": {"type": {"completed": True}},
+                                        "competitors": [
+                                            {"homeAway": "home", "team": {"displayName": "Fulham"}, "score": "2"},
+                                            {"homeAway": "away", "team": {"displayName": "Brentford"}, "score": "1"},
+                                        ],
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return _FakeResp(200, {"events": []})
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    resolver = ScoreResolver(propline_key=None, api_football_key=None)
+    res = resolver.resolve_match_result(
+        event_id="espn_20261212_fulham_vs_brentford",
+        provider_event_id=None,
+        home_team="Fulham",
+        away_team="Brentford",
+        kickoff_iso="2026-12-12T15:00:00Z",
+        sports=["soccer_epl"],
+        now_dt=datetime(2026, 12, 12, 18, 0, 0, tzinfo=UTC),
+    )
+    assert res.status == MatchStatus.FINISHED
+    assert res.home_score == 2
+    assert res.away_score == 1
+    assert res.result_source == "ESPN_SCOREBOARD_API"
